@@ -404,6 +404,63 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// [`Feed::queue`] with the taking of the bytes left to the caller
+    /// ([`unlocked_copies`]): the piece is cut and its copy queued here, in
+    /// the order of the announcements, and the bytes owed are returned, for
+    /// the caller to take with the feed's lock let go and [`COPYING`] held
+    /// shared. `None`: taken here already (with the check's model).
+    fn queue_owed(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<Owed>, Want> {
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return self.queue(start, from, to, made).map(|()| None);
+        }
+        let len = (to - from) as u64;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        Ok(Some(Owed { src: from, dst: data, len: to - from }))
+    }
+}
+
+/// Bytes of title memory a queued copy's piece still waits for
+/// ([`Feed::queue_owed`]).
+struct Owed {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+}
+
+/// Held shared by an announcement while it takes the bytes its queued copies
+/// owe, with the feed's lock let go; taken exclusively, under the feed's
+/// lock, by who takes the queued copies for a submission ([`settled`]): no
+/// copy goes to the card before its piece holds its bytes.
+static COPYING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Whether an announcement takes its bytes with the feed's lock let go
+/// (`LARP_FEED_UNLOCKED`, on unless `0`).
+///
+/// The feed's lock was held over the copy of every announcement's bytes into
+/// upload memory: some nine thousand announcements a frame, 31 MB, from every
+/// thread of the title's that records or runs a job, one after the other.
+/// What the lock is for is the order of the queued copies, which is the order
+/// of the cuts. The bytes are still taken inside the announcement's call, by
+/// the thread that announced them, so they are as final as before; another
+/// thread's piece is other upload memory. A later copy of the same bytes
+/// still holds bytes no older: its piece is cut later and its bytes taken
+/// after its cut.
+fn unlocked_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FEED_UNLOCKED").map_or(true, |v| v != "0");
+        tracing::info!(on, "the fed graphics heap: announcements take their bytes with the feed's lock let go (LARP_FEED_UNLOCKED)");
+        on
+    })
+}
+
+/// With the feed's lock held, before queued copies are taken for a
+/// submission: every announcement that queued one has taken its bytes.
+fn settled() {
+    drop(COPYING.write().unwrap_or_else(|e| e.into_inner()));
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -647,6 +704,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    let later = unlocked_copies();
+    // The bytes the copies queued in a section of the lock still owe.
+    let mut owed: Vec<Owed> = Vec::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -664,7 +724,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let queued = if later {
+                    feed.queue_owed(start, a, b, &mut made).map(|o| owed.extend(o))
+                } else {
+                    feed.queue(start, a, b, &mut made)
+                };
+                match queued {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -691,8 +756,15 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // The bytes owed are taken with the lock let go, [`COPYING`] taken
+        // shared before it is: who takes the queued copies next waits for it.
+        let copying = (!owed.is_empty()).then(|| COPYING.read().unwrap_or_else(|e| e.into_inner()));
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        for o in owed.drain(..) {
+            take(o.src, o.dst, o.len);
+        }
+        drop(copying);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1772,6 +1844,7 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
+        settled();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
@@ -1794,6 +1867,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
+        settled();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return;
